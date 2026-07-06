@@ -1,0 +1,13 @@
+services:
+  devops-helper:
+    build: .
+    container_name: devops-helper
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    volumes:
+      - ./devops_hub.db:/app/devops_hub.db
+      - ./documente:/app/documente
+      - ./invatare:/app/invatare
+    restart: unless-stopped

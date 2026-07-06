@@ -1,0 +1,5 @@
+streamlit==1.57.0
+google-genai==2.2.0
+numpy==2.4.4
+pypdf==6.12.2
+python-dotenv==1.2.2

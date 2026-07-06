@@ -1,0 +1,29 @@
+# Ignoră fișierele locale din folderul DevOps Helper
+.venv/
+.env
+__pycache__/
+
+# Ignoră handbook-urile generate automat (dacă vrei să nu fie commise în Git)
+*.md
+!README.md
+!Kubernetes.md
+!Linux.md
+!K8s_troubleshooting.md
+!Terraform.md
+!Terraform_AWS_s3_bucket_best_practice.md
+!azure_k8s_.md
+!kubernetes,_linux,_terraform_and_AI_interview_draft.md
+
+# Ignoră setările utilizatorilor (chei API)
+user_config.json
+
+# Ignoră baza de date locală SQLite (conține date specifice utilizatorului)
+devops_hub.db
+
+# Ignoră manualele PDF descărcate local (păstrează doar folderul gol)
+documente/*
+!documente/.gitkeep
+
+# Ignoră cursurile generate local (păstrează doar folderul gol)
+invatare/*
+!invatare/.gitkeep
