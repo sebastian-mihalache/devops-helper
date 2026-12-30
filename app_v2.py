@@ -6,6 +6,13 @@ import ai_helper_v2 as ai_helper
 import pdf_generator
 from generator import genereaza_handbook
 
+APP_VERSION = "v1.3.0"
+
+
+@st.cache_data(show_spinner=False)
+def _build_readme_pdf_cached(readme_text: str, mtime: float) -> bytes:
+    return pdf_generator.generate_course_pdf(f"Cloud & DevOps Career Hub {APP_VERSION} - Documentație", readme_text)
+
 
 # --- Configurare Pagină ---
 st.set_page_config(
@@ -195,10 +202,10 @@ with st.sidebar.expander("📚 Biblioteca ta indexată", expanded=False):
 # Subsol Sidebar (Metadata)
 st.sidebar.markdown("---")
 st.sidebar.markdown(
-    "<div style='text-align: center; color: #64748b; font-size: 0.8rem;'>"
-    "<b>Version:</b> v1.2.0<br>"
-    "Created by Sebastian MM @msecur"
-    "</div>",
+    f"<div style='text-align: center; color: #64748b; font-size: 0.8rem;'>"
+    f"<b>Version:</b> {APP_VERSION}<br>"
+    f"Created by Sebastian MM @msecur"
+    f"</div>",
     unsafe_allow_html=True
 )
 
@@ -207,13 +214,14 @@ st.markdown("<h1 class='main-title'>🚀 Cloud & DevOps Career Hub</h1>", unsafe
 st.markdown("<p class='subtitle'>Pregătește-te pentru interviuri, generează laboratoare practice și interoghează documentația tehnică cu ajutorul AI.</p>", unsafe_allow_html=True)
 
 # Definire Tabs
-tab_chat, tab_jd, tab_projects, tab_library, tab_labs, tab_quizzes = st.tabs([
+tab_chat, tab_jd, tab_projects, tab_library, tab_labs, tab_quizzes, tab_docs = st.tabs([
     "💬 AI Copilot (Chat RAG)", 
     "📋 Analizator Job Descriptions", 
     "📁 Proiecte de Pregătire",
     "📚 Bibliotecă Documente", 
     "🧪 Laboratoare & Manuale",
-    "✍️ Chestionare & Teste"
+    "✍️ Chestionare & Teste",
+    "📖 Ghid & Documentație"
 ])
 
 # ==========================================
@@ -932,11 +940,85 @@ with tab_quizzes:
     else:
         st.write("Nu ai finalizat niciun test până acum.")
 
+# ==========================================
+# 7. TAB: GHID & DOCUMENTAȚIE (README LIVE)
+# ==========================================
+with tab_docs:
+    st.header("📖 Ghid de Utilizare & Documentație Tehnică")
+    st.write("Documentația completă a aplicației este citită live din `README.md`, împreună cu starea curentă a instanței tale.")
+
+    stats = db_manager.get_db_stats()
+    disk_files = len([f for f in os.listdir("documente") if f.lower().endswith((".pdf", ".md", ".txt"))]) if os.path.exists("documente") else 0
+
+    col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+    col_m1.metric("📚 Documente indexate", f"{stats['documents']} / {disk_files}")
+    col_m2.metric("🧠 Fragmente RAG", f"{stats['document_chunks']:,}".replace(",", "."))
+    col_m3.metric("📁 Proiecte JD", stats["job_descriptions"])
+    col_m4.metric("✍️ Teste (generate / făcute)", f"{stats['quizzes']} / {stats['quiz_history']}")
+
+    st.markdown("---")
+
+    readme_path = "README.md"
+    if os.path.exists(readme_path):
+        with open(readme_path, "r", encoding="utf-8") as f:
+            readme_content = f.read()
+        readme_mtime = os.path.getmtime(readme_path)
+
+        sections = {}
+        current_sec = "🏠 Prezentare Generală"
+        buf = []
+        for line in readme_content.splitlines():
+            if line.startswith("## "):
+                sections[current_sec] = "\n".join(buf).strip()
+                current_sec = line[3:].strip()
+                buf = [line]
+            else:
+                buf.append(line)
+        sections[current_sec] = "\n".join(buf).strip()
+
+        col_nav, col_dl1, col_dl2 = st.columns([3, 1, 1])
+        with col_nav:
+            sec_choice = st.selectbox(
+                "Sari rapid la o secțiune:",
+                options=["📄 Toată documentația (completă)"] + list(sections.keys()),
+                key="readme_section_select_v2"
+            )
+        with col_dl1:
+            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+            st.download_button(
+                label="⬇️ README (.md)",
+                data=readme_content,
+                file_name="README.md",
+                mime="text/markdown",
+                key="dl_readme_md_v2"
+            )
+        with col_dl2:
+            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+            try:
+                readme_pdf = _build_readme_pdf_cached(readme_content, readme_mtime)
+                st.download_button(
+                    label="📄 Ghid (.pdf)",
+                    data=readme_pdf,
+                    file_name=f"Cloud_DevOps_Career_Hub_{APP_VERSION}_Ghid.pdf",
+                    mime="application/pdf",
+                    key="dl_readme_pdf_v2"
+                )
+            except Exception as e:
+                st.warning(f"PDF indisponibil: {e}")
+
+        st.markdown("---")
+        if sec_choice == "📄 Toată documentația (completă)":
+            st.markdown(readme_content)
+        else:
+            st.markdown(sections[sec_choice])
+    else:
+        st.warning("Fișierul `README.md` nu a fost găsit în directorul aplicației.")
+
 # Subsol Pagina (Metadata)
 st.markdown("---")
 st.markdown(
-    "<div style='text-align: center; color: #64748b; font-size: 0.85rem; margin-top: 2rem; margin-bottom: 1rem;'>"
-    "🚀 Cloud & DevOps Career Hub &bull; <b>Version v1.2.0</b> &bull; Created by Sebastian MM @msecur"
-    "</div>",
+    f"<div style='text-align: center; color: #64748b; font-size: 0.85rem; margin-top: 2rem; margin-bottom: 1rem;'>"
+    f"🚀 Cloud & DevOps Career Hub &bull; <b>Version {APP_VERSION}</b> &bull; Created by Sebastian MM @msecur"
+    f"</div>",
     unsafe_allow_html=True
 )

@@ -268,5 +268,16 @@ def delete_storage_link(link_id):
     conn.commit()
     conn.close()
 
+def get_db_stats():
+    """Returnează rapid statisticile bazei de date fără a încărca embedding-urile în memorie."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    stats = {}
+    for table in ["documents", "document_chunks", "job_descriptions", "quizzes", "quiz_history", "storage_links"]:
+        cursor.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
+        stats[table] = cursor.fetchone()["cnt"]
+    conn.close()
+    return stats
+
 # Inițializează baza de date la import
 init_db()

@@ -17,6 +17,9 @@ __pycache__/
 # Ignoră setările utilizatorilor (chei API)
 user_config.json
 
+# Ignoră fișiere personale
+cv.html
+
 # Ignoră baza de date locală SQLite (conține date specifice utilizatorului)
 devops_hub.db
 

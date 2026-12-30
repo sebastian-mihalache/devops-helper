@@ -20,6 +20,8 @@ def remove_emojis(text: str) -> str:
         "\U0001FA70-\U0001FAFF"
         "\U00002600-\U000026FF"
         "\U00002B00-\U00002BFF"
+        "\uFE0F"
+        "\u200D"
         "]+", flags=re.UNICODE
     )
     return emoji_pattern.sub('', text)
