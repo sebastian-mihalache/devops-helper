@@ -1,17 +1,9 @@
 import os
-from google import genai
-from dotenv import load_dotenv
+import ai_helper
 
-load_dotenv()
-
-# Configuram clientul GenAI
-client = genai.Client(
-    api_key=os.getenv("GOOGLE_API_KEY")
-)
-
-def genereaza_handbook(subiect):
+def genereaza_handbook(subiect, model="gemini-2.5-flash"):
     try:
-        # Folosim modelul pe care l-am gasit in lista ta
+        # Folosim modelul configurat cu fallback automat în caz de supraîncărcare (503)
         prompt = f"""Actioneaza ca un expert DevOps. Fa un handbook scurt pentru: {subiect}
 
 Structura obligatorie:
@@ -19,10 +11,11 @@ Structura obligatorie:
 2. În acea secțiune, listează exact 5 comenzi (una per linie sau numerotate 1–5), cele mai critice pentru subiect, fiecare cu o explicație foarte scurtă (o linie).
 3. Abia după această secțiune continuă cu restul handbook-ului (exemple, tips, troubleshooting), păstrând totul concis."""
 
-        raspuns = client.models.generate_content(
-            model="gemini-2.5-flash",
+        raspuns = ai_helper.generate_content_with_retry(
+            model=model,
             contents=prompt,
         )
+
         return raspuns.text
     except Exception as e:
         return f"A aparut o eroare la generare: {e}"

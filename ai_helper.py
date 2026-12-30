@@ -1,8 +1,10 @@
 import os
 import json
 import re
+from typing import List, Optional, Union
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import db_manager
 import vector_store
@@ -14,8 +16,153 @@ client = genai.Client(
     api_key=os.getenv("GOOGLE_API_KEY")
 )
 
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+    "gemini-flash-latest",
+    "gemini-3.6-flash"
+]
+
+class InterviewQuestion(BaseModel):
+    question: str = Field(description="Întrebarea de interviu tehnic")
+    answer: str = Field(description="Răspunsul recomandat și explicația tehnică detaliată")
+
+class JobAnalysis(BaseModel):
+    tech_stack: List[str] = Field(default_factory=list, description="Lista tehnologiilor DevOps / Cloud menționate")
+    extracted_requirements: List[str] = Field(default_factory=list, description="Responsabilități sau cerințe principale non-tehnice")
+    study_plan: str = Field(..., description="Plan de studiu detaliat Markdown structurat pe săptămâni/subiecte")
+    interview_prep: List[InterviewQuestion] = Field(default_factory=list, description="5 întrebări complexe de interviu tehnic cu răspunsuri")
+
+class QuizQuestion(BaseModel):
+    question: str = Field(description="Întrebarea propriu-zisă")
+    options: List[str] = Field(description="Exact 4 opțiuni de răspuns")
+    correct_index: int = Field(description="Indexul variantei corecte (0, 1, 2 sau 3)")
+    explanation: str = Field(description="Explicație de ce acest răspuns este corect")
+
+class QuizContainer(BaseModel):
+    questions: List[QuizQuestion] = Field(description="Lista întrebărilor generate")
+
 def get_gemini_client():
     return client
+
+def generate_content_with_retry(model: str, contents, config=None, fallback_models: list = None):
+    """
+    Apelează client.models.generate_content cu retry și fallback automat pe modele stabile
+    în caz de erori tranzitorii (503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, rate-limits).
+    """
+    if fallback_models is None:
+        fallback_models = FALLBACK_MODELS
+        
+    candidates = [model] if model else []
+    for fb in fallback_models:
+        if fb not in candidates:
+            candidates.append(fb)
+            
+    last_err = None
+    for cand in candidates:
+        try:
+            return client.models.generate_content(
+                model=cand,
+                contents=contents,
+                config=config
+            )
+        except Exception as e:
+            err_str = str(e)
+            last_err = e
+            is_transient = any(code in err_str for code in ["503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "high demand", "Overloaded"])
+            print(f"[Gemini API] Modelul '{cand}' a întâmpinat o problemă: {err_str[:120]}... {'(Reîncercăm cu modelul de rezervă...)' if is_transient else ''}")
+            
+            if is_transient:
+                continue
+            
+            # Dacă schema nu este suportată pe modelul respectiv, încercăm cu fallback pe JSON pur
+            if config and getattr(config, 'response_schema', None) is not None:
+                try:
+                    fallback_config = types.GenerateContentConfig(response_mime_type="application/json")
+                    return client.models.generate_content(
+                        model=cand,
+                        contents=contents,
+                        config=fallback_config
+                    )
+                except Exception as inner_e:
+                    last_err = inner_e
+                    continue
+            continue
+            
+    raise last_err or RuntimeError("Toate apelurile către modelele Gemini au eșuat.")
+
+def parse_json_safely(text: str):
+    """Curăță și parsează JSON-ul returnat de LLM, gestionând blocuri de markdown și eventuale caractere ne-escapate."""
+    if not text:
+        raise ValueError("Răspunsul primit de la model este gol.")
+        
+    cleaned = text.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    cleaned = cleaned.strip()
+    
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        # Încercăm extragerea primului bloc structurat { ... } sau [ ... ]
+        first_brace = cleaned.find("{")
+        last_brace = cleaned.rfind("}")
+        first_bracket = cleaned.find("[")
+        last_bracket = cleaned.rfind("]")
+        
+        candidates = []
+        if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+            candidates.append(cleaned[first_brace:last_brace + 1])
+        if first_bracket != -1 and last_bracket != -1 and last_bracket > first_bracket:
+            candidates.append(cleaned[first_bracket:last_bracket + 1])
+            
+        for cand in candidates:
+            try:
+                return json.loads(cand)
+            except Exception:
+                pass
+        raise
+
+def get_available_gemini_models() -> list:
+    """Descoperă dinamic modelele de generare text disponibile în API-ul Gemini al utilizatorului."""
+    default_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash"
+    ]
+    try:
+        live_models = []
+        for m in client.models.list():
+            name = getattr(m, 'name', '')
+            if name.startswith("models/"):
+                name = name.replace("models/", "")
+            if ("flash" in name or "pro" in name or "gemma" in name) and not name.startswith("antigravity"):
+                if not any(x in name for x in ["tts", "image", "audio", "embedding", "veo", "imagen", "lyria", "robotics", "computer-use", "customtools", "live-preview", "transcribe"]):
+                    if name not in ["gemini-2.5-flash-lite", "gemini-2.5-pro"]:
+                        if name not in live_models:
+                            live_models.append(name)
+        # Sortăm astfel încât modelele stabile și rapide Flash să fie primele opțiuni
+        preferred_priority = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
+            "gemini-3.6-flash"
+        ]
+        sorted_models = [m for m in preferred_priority if m in live_models]
+        sorted_models += [m for m in live_models if m not in sorted_models]
+        return sorted_models if sorted_models else default_models
+    except Exception:
+        return default_models
 
 def ask_ai_with_rag(query: str, model: str = "gemini-2.5-flash") -> str:
     """Interoghează AI-ul oferind ca context fragmentele relevante găsite în cărți."""
@@ -27,7 +174,6 @@ def ask_ai_with_rag(query: str, model: str = "gemini-2.5-flash") -> str:
     if similar_chunks:
         context_parts = []
         for i, chunk in enumerate(similar_chunks):
-            # Luăm numele documentului pentru a-l afișa ca sursă
             doc_id = chunk["document_id"]
             conn = db_manager.get_connection()
             cursor = conn.cursor()
@@ -63,7 +209,7 @@ Răspunde clar, structurat (folosește Markdown, liste și blocuri de cod unde e
 Răspunde clar, structurat (folosește Markdown, liste și blocuri de cod unde este cazul)."""
 
     try:
-        response = client.models.generate_content(
+        response = generate_content_with_retry(
             model=model,
             contents=prompt,
         )
@@ -87,31 +233,21 @@ Te rog să generezi un răspuns în format JSON valid care să conțină exact u
 2. "extracted_requirements": O listă scurtă cu principalele responsabilități sau cerințe non-tehnice.
 3. "study_plan": Un plan de studiu detaliat în format Markdown care să îl pregătească pe utilizator pentru acest post (pe săptămâni sau pe subiecte, conținând concepte cheie de învățat).
 4. "interview_prep": O listă de 5 întrebări de interviu tehnic complexe (cu răspunsurile lor sugerate incluse) specifice acestui tech stack și nivel al jobului.
-
-Formatul răspunsului trebuie să fie strict JSON. Nu include text înainte sau după JSON-ul propriu-zis.
 """
     try:
-        response = client.models.generate_content(
+        response = generate_content_with_retry(
             model=model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                response_mime_type="application/json"
+                response_mime_type="application/json",
+                response_schema=JobAnalysis
             )
         )
         
-        # Curățare text răspuns (uneori modelul pune cod în blockuri ```json)
-        text = response.text.strip()
-        if text.startswith("```json"):
-            text = text[7:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
-        
-        data = json.loads(text)
+        data = parse_json_safely(response.text)
         
         # Salvăm în baza de date
         tech_stack_str = ", ".join(data.get("tech_stack", []))
-        # Salvăm planul de studiu + pregătirea interviului ca un bloc markdown
         study_plan_full = data.get("study_plan", "") + "\n\n## 💡 Întrebări Pregătire Interviu\n"
         for idx, q in enumerate(data.get("interview_prep", [])):
             if isinstance(q, dict):
@@ -124,48 +260,34 @@ Formatul răspunsului trebuie să fie strict JSON. Nu include text înainte sau 
         return data
     except Exception as e:
         print(f"Eroare la analiza JD: {e}")
-        # Răspuns de fallback
         return {
             "tech_stack": ["Eroare analiza"],
             "extracted_requirements": [str(e)],
-            "study_plan": "Nu s-a putut genera planul de studiu din cauza unei erori.",
+            "study_plan": f"Nu s-a putut genera planul de studiu din cauza unei erori: {e}",
             "interview_prep": []
         }
 
 def generate_quiz(subject: str, num_questions: int = 5, model: str = "gemini-2.5-flash") -> list:
     """Generează un set de întrebări grilă (quiz) pe baza unui subiect DevOps."""
     prompt = f"""Ești un evaluator tehnic DevOps. Generează un chestionar (quiz) cu {num_questions} întrebări grilă despre: "{subject}".
-Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură opțiune corectă.
-
-Răspunde strict în format JSON valid. Formatul trebuie să fie o listă de obiecte (array of objects) unde fiecare obiect reprezintă o întrebare și are fix structura asta:
-[
-  {{
-    "question": "Întrebarea propriu-zisă...",
-    "options": ["Varianta A", "Varianta B", "Varianta C", "Varianta D"],
-    "correct_index": 0, // Indexul variantei corecte (0, 1, 2 sau 3)
-    "explanation": "Explicație de ce este corect acest răspuns și de ce celelalte sunt greșite."
-  }}
-]
-
-Nu pune cod Markdown în jurul JSON-ului, doar textul JSON curat.
-"""
+Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură opțiune corectă."""
     try:
-        response = client.models.generate_content(
+        response = generate_content_with_retry(
             model=model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                response_mime_type="application/json"
+                response_mime_type="application/json",
+                response_schema=QuizContainer
             )
         )
         
-        text = response.text.strip()
-        if text.startswith("```json"):
-            text = text[7:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
-        
-        questions = json.loads(text)
+        parsed = parse_json_safely(response.text)
+        if isinstance(parsed, dict) and "questions" in parsed:
+            questions = parsed["questions"]
+        elif isinstance(parsed, list):
+            questions = parsed
+        else:
+            questions = []
         
         # Salvăm chestionarul în baza de date
         db_manager.add_quiz(subject, questions)
@@ -199,22 +321,11 @@ Subiectele laboratoarelor trebuie să fie foarte relevante pentru jobul: "{title
 Răspunde în format Markdown."""
 
     quiz_prompt = f"""Ești un evaluator tehnic DevOps. Generează un chestionar (quiz) cu 5 întrebări grilă bazate pe tehnologiile: {tech_stack} și specifice pentru cerințele postului: "{title}".
-Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură opțiune corectă.
-
-Răspunde strict în format JSON valid. Formatul trebuie să fie o listă de obiecte (array of objects) unde fiecare obiect reprezintă o întrebare și are fix structura asta:
-[
-  {{
-    "question": "Întrebarea...",
-    "options": ["Opțiunea A", "Opțiunea B", "Opțiunea C", "Opțiunea D"],
-    "correct_index": 0,
-    "explanation": "Explicație de ce este corect acest răspuns și de ce celelalte sunt greșite."
-  }}
-]
-"""
+Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură opțiune corectă."""
 
     def call_doc():
         try:
-            res = client.models.generate_content(model=model, contents=doc_prompt)
+            res = generate_content_with_retry(model=model, contents=doc_prompt)
             with open(os.path.join(dir_path, "documentatie.md"), "w", encoding="utf-8") as f:
                 f.write(res.text)
             return True
@@ -224,7 +335,7 @@ Răspunde strict în format JSON valid. Formatul trebuie să fie o listă de obi
 
     def call_labs():
         try:
-            res = client.models.generate_content(model=model, contents=lab_prompt)
+            res = generate_content_with_retry(model=model, contents=lab_prompt)
             with open(os.path.join(dir_path, "laboratoare.md"), "w", encoding="utf-8") as f:
                 f.write(res.text)
             return True
@@ -234,23 +345,24 @@ Răspunde strict în format JSON valid. Formatul trebuie să fie o listă de obi
 
     def call_quiz():
         try:
-            res = client.models.generate_content(
+            res = generate_content_with_retry(
                 model=model,
                 contents=quiz_prompt,
                 config=types.GenerateContentConfig(
-                    response_mime_type="application/json"
+                    response_mime_type="application/json",
+                    response_schema=QuizContainer
                 )
             )
-            text = res.text.strip()
-            if text.startswith("```json"):
-                text = text[7:]
-            if text.endswith("```"):
-                text = text[:-3]
-            text = text.strip()
-            
-            questions = json.loads(text)
+            parsed = parse_json_safely(res.text)
+            if isinstance(parsed, dict) and "questions" in parsed:
+                questions = parsed["questions"]
+            elif isinstance(parsed, list):
+                questions = parsed
+            else:
+                questions = []
+
             with open(os.path.join(dir_path, "quiz.json"), "w", encoding="utf-8") as f:
-                json.dump(questions, f, indent=2)
+                json.dump(questions, f, indent=2, ensure_ascii=False)
                 
             # Înregistrăm și în DB
             db_manager.add_quiz(f"Job: {title}", questions)
@@ -277,4 +389,3 @@ Răspunde strict în format JSON valid. Formatul trebuie să fie o listă de obi
                 results[task_name] = False
 
     return results.get("documentatie", False) and results.get("laboratoare", False)
-

@@ -7,3 +7,9 @@ __pycache__
 Dockerfile
 docker-compose.yml
 .env
+user_config.json
+devops_hub.db
+documente
+invatare
+cv.html
+Documentatie_Tehnica.pdf

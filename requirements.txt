@@ -3,3 +3,6 @@ google-genai==2.2.0
 numpy==2.4.4
 pypdf==6.12.2
 python-dotenv==1.2.2
+fpdf2==2.8.7
+markdown==3.10.3
+pydantic>=2.0.0

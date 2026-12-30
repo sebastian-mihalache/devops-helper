@@ -25,12 +25,42 @@ def load_user_config():
         "gemini_api_key": os.getenv("GOOGLE_API_KEY", ""),
         "claude_api_key": "",
         "openai_api_key": "",
-        "selected_model": "gemini-2.5-flash"
+        "selected_model": "gemini-3.6-flash"
     }
 
 def save_user_config(config):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=4)
+
+def get_available_gemini_models() -> list:
+    """Descoperă dinamic modelele de generare text disponibile în API-ul Gemini al utilizatorului."""
+    default_models = [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash-lite"
+    ]
+    try:
+        config = load_user_config()
+        api_key = config.get("gemini_api_key") or os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            return default_models
+        client = genai.Client(api_key=api_key)
+        live_models = []
+        for m in client.models.list():
+            name = getattr(m, 'name', '')
+            if name.startswith("models/"):
+                name = name.replace("models/", "")
+            if ("flash" in name or "pro" in name or "gemma" in name) and not name.startswith("antigravity"):
+                if not any(x in name for x in ["tts", "image", "audio", "embedding", "veo", "imagen", "lyria", "robotics", "computer-use", "customtools"]):
+                    if name not in live_models:
+                        live_models.append(name)
+        return live_models if live_models else default_models
+    except Exception:
+        return default_models
 
 # Funcție centralizată de apel LLM
 def generate_text_with_llm(prompt: str, system_instruction: str = None, response_mime_type: str = None) -> str:
@@ -44,7 +74,8 @@ def generate_text_with_llm(prompt: str, system_instruction: str = None, response
         
         # Inițializăm clientul Gemini
         client = genai.Client(api_key=api_key)
-        model = config.get("selected_model", "gemini-2.5-flash")
+        model = config.get("selected_model", "gemini-3.6-flash")
+
         
         # Pregătim configurarea
         gen_config = {}
@@ -53,12 +84,24 @@ def generate_text_with_llm(prompt: str, system_instruction: str = None, response
         if system_instruction:
             gen_config["system_instruction"] = system_instruction
             
-        res = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(**gen_config) if gen_config else None
-        )
-        return res.text
+        fallback_candidates = [model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash"]
+        unique_candidates = [m for idx, m in enumerate(fallback_candidates) if m and m not in fallback_candidates[:idx]]
+        
+        last_e = None
+        for m in unique_candidates:
+            try:
+                res = client.models.generate_content(
+                    model=m,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**gen_config) if gen_config else None
+                )
+                return res.text
+            except Exception as e:
+                last_e = e
+                if any(code in str(e) for code in ["503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "high demand"]):
+                    continue
+                raise
+        raise last_e
 
     elif provider == "Claude":
         api_key = config.get("claude_api_key")

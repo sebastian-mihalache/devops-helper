@@ -3,7 +3,9 @@ import streamlit as st
 import db_manager
 import vector_store
 import ai_helper_v2 as ai_helper
+import pdf_generator
 from generator import genereaza_handbook
+
 
 # --- Configurare Pagină ---
 st.set_page_config(
@@ -101,10 +103,13 @@ with st.sidebar.expander("🔑 Configurare Chei API & AI", expanded=False):
     
     # Model selector pe baza providerului selectat
     if provider == "Gemini":
-        models_options = ["gemini-2.5-flash", "gemini-2.5-pro"]
-        default_model = config.get("selected_model", "gemini-2.5-flash")
-        if default_model not in models_options: default_model = "gemini-2.5-flash"
+        models_options = ai_helper.get_available_gemini_models()
+        default_model = config.get("selected_model", "gemini-3.6-flash")
+        if default_model not in models_options:
+            default_model = models_options[0]
         sel_model = st.selectbox("Alege Model:", models_options, index=models_options.index(default_model))
+
+
         
         gemini_key = st.text_input("Cheie API Gemini:", value=config.get("gemini_api_key", ""), type="password")
         claude_key = config.get("claude_api_key", "")
@@ -402,6 +407,34 @@ with tab_projects:
                         st.error("A apărut o eroare la generarea materialelor.")
             st.markdown("---")
             
+        # Opțiune descărcare pachet complet PDF Ebook
+        if has_doc or has_labs:
+            try:
+                doc_text = ""
+                labs_text = ""
+                if has_doc:
+                    with open(os.path.join(job_dir, "documentatie.md"), "r", encoding="utf-8") as f:
+                        doc_text = f.read()
+                if has_labs:
+                    with open(os.path.join(job_dir, "laboratoare.md"), "r", encoding="utf-8") as f:
+                        labs_text = f.read()
+                
+                combined_pdf = pdf_generator.generate_combined_course_pdf(
+                    project_title=title,
+                    study_plan=study_plan,
+                    doc_content=doc_text,
+                    labs_content=labs_text
+                )
+                st.download_button(
+                    label="📚 Descarcă Pachet Complet Curs (PDF Ebook)",
+                    data=combined_pdf,
+                    file_name=f"curs_complet_{title.replace(' ', '_')}.pdf",
+                    mime="application/pdf",
+                    key=f"dl_combined_pdf_v2_{jd_id}"
+                )
+            except Exception as e:
+                st.warning(f"Generare PDF Ebook indisponibilă: {e}")
+
         # Creăm sub-taburi pentru proiectul selectat
         p_tab_plan, p_tab_doc, p_tab_labs, p_tab_quiz = st.tabs([
             "📋 Plan de Studiu", 
@@ -413,6 +446,17 @@ with tab_projects:
         with p_tab_plan:
             st.markdown("### 📋 Planul de Studiu & Întrebări Pregătitoare")
             st.markdown(study_plan)
+            try:
+                plan_pdf = pdf_generator.generate_course_pdf(f"Plan de Studiu - {title}", study_plan)
+                st.download_button(
+                    label="📄 Descarcă Plan de Studiu (PDF)",
+                    data=plan_pdf,
+                    file_name=f"plan_studiu_{title.replace(' ', '_')}.pdf",
+                    mime="application/pdf",
+                    key=f"dl_plan_pdf_v2_{jd_id}"
+                )
+            except Exception as e:
+                st.error(f"Eroare la generare PDF plan de studiu: {e}")
             
         with p_tab_doc:
             st.markdown("### 📖 Note de Curs & Cheat Sheets")
@@ -421,13 +465,25 @@ with tab_projects:
                     with open(os.path.join(job_dir, "documentatie.md"), "r", encoding="utf-8") as f:
                         doc_content = f.read()
                     st.markdown(doc_content)
-                    st.download_button(
-                        label="⬇️ Descarcă Note de Curs (Markdown)",
-                        data=doc_content,
-                        file_name=f"documentatie_{title.replace(' ', '_')}.md",
-                        mime="text/markdown",
-                        key=f"dl_doc_{jd_id}"
-                    )
+                    
+                    col_d1, col_d2 = st.columns(2)
+                    with col_d1:
+                        st.download_button(
+                            label="⬇️ Descarcă Note de Curs (Markdown)",
+                            data=doc_content,
+                            file_name=f"documentatie_{title.replace(' ', '_')}.md",
+                            mime="text/markdown",
+                            key=f"dl_doc_v2_{jd_id}"
+                        )
+                    with col_d2:
+                        pdf_data = pdf_generator.generate_course_pdf(f"Note de Curs - {title}", doc_content)
+                        st.download_button(
+                            label="📄 Descarcă Note de Curs (PDF)",
+                            data=pdf_data,
+                            file_name=f"documentatie_{title.replace(' ', '_')}.pdf",
+                            mime="application/pdf",
+                            key=f"dl_doc_pdf_v2_{jd_id}"
+                        )
                 except Exception as e:
                     st.error(f"Eroare la citirea documentației de pe disc: {e}")
             else:
@@ -440,17 +496,30 @@ with tab_projects:
                     with open(os.path.join(job_dir, "laboratoare.md"), "r", encoding="utf-8") as f:
                         labs_content = f.read()
                     st.markdown(labs_content)
-                    st.download_button(
-                        label="⬇️ Descarcă Laboratoare Practice (Markdown)",
-                        data=labs_content,
-                        file_name=f"laboratoare_{title.replace(' ', '_')}.md",
-                        mime="text/markdown",
-                        key=f"dl_labs_{jd_id}"
-                    )
+                    
+                    col_l1, col_l2 = st.columns(2)
+                    with col_l1:
+                        st.download_button(
+                            label="⬇️ Descarcă Laboratoare Practice (Markdown)",
+                            data=labs_content,
+                            file_name=f"laboratoare_{title.replace(' ', '_')}.md",
+                            mime="text/markdown",
+                            key=f"dl_labs_v2_{jd_id}"
+                        )
+                    with col_l2:
+                        pdf_labs_data = pdf_generator.generate_course_pdf(f"Laboratoare Practice - {title}", labs_content)
+                        st.download_button(
+                            label="📄 Descarcă Laboratoare Practice (PDF)",
+                            data=pdf_labs_data,
+                            file_name=f"laboratoare_{title.replace(' ', '_')}.pdf",
+                            mime="application/pdf",
+                            key=f"dl_labs_pdf_v2_{jd_id}"
+                        )
                 except Exception as e:
                     st.error(f"Eroare la citirea laboratoarelor de pe disc: {e}")
             else:
                 st.info("Laboratoarele practice nu au fost generate încă pentru acest proiect.")
+
                 
         with p_tab_quiz:
             st.markdown("### ✍️ Test Grilă Interactiv pentru Job")
@@ -664,22 +733,42 @@ with tab_labs:
                 
                 st.success(f"✅ Generat cu succes! Fișierul a fost salvat local ca: {nume_fisier}")
                 
-                # Ofertă de download/share
-                st.download_button("Descarcă fișierul", rezultat, file_name=nume_fisier)
+                # Ofertă de download MD și PDF
+                col_hb1, col_hb2 = st.columns(2)
+                with col_hb1:
+                    st.download_button("⬇️ Descarcă Markdown (.md)", rezultat, file_name=nume_fisier, key="dl_hb_md_v2")
+                with col_hb2:
+                    try:
+                        hb_pdf = pdf_generator.generate_course_pdf(f"Handbook - {subiect_handbook}", rezultat)
+                        st.download_button("📄 Descarcă PDF (.pdf)", hb_pdf, file_name=nume_fisier.replace(".md", ".pdf"), mime="application/pdf", key="dl_hb_pdf_v2")
+                    except Exception as e:
+                        st.warning(f"Generare PDF indisponibilă: {e}")
         else:
             st.warning("Te rog să introduci un subiect!")
             
     # Afișare arhivă locală de manuale MD (funcționalitate originală actualizată)
     st.markdown("---")
-    st.subheader("📚 Arhiva Manuale Generate anterior (.md)")
-    files = [f for f in os.listdir('.') if f.endswith('.md')]
+    st.subheader("📚 Arhiva Manuale Generate anterior")
+    files = [f for f in os.listdir('.') if f.endswith('.md') and f not in ['README.md']]
     if files:
         selected_file = st.selectbox("Vezi manuale generate:", files)
-        if st.button("Citește manual selectat"):
-            with open(selected_file, "r") as f:
-                st.info(f.read())
+        if selected_file:
+            with open(selected_file, "r", encoding="utf-8") as f:
+                content_archive = f.read()
+            st.markdown(content_archive)
+            
+            c_arch1, c_arch2 = st.columns(2)
+            with c_arch1:
+                st.download_button("⬇️ Descarcă Markdown", content_archive, file_name=selected_file, mime="text/markdown", key=f"dl_arch_md_v2_{selected_file}")
+            with c_arch2:
+                try:
+                    arch_pdf = pdf_generator.generate_course_pdf(selected_file.replace(".md", ""), content_archive)
+                    st.download_button("📄 Descarcă PDF", arch_pdf, file_name=selected_file.replace(".md", ".pdf"), mime="application/pdf", key=f"dl_arch_pdf_v2_{selected_file}")
+                except Exception as e:
+                    st.warning(f"Eroare generare PDF arhivă: {e}")
     else:
         st.write("Încă nu ai generat niciun manual.")
+
 
 # ==========================================
 # 5. TAB: CHESTIONARE & TESTE
