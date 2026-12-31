@@ -1,4 +1,5 @@
 import os
+import base64
 import streamlit as st
 import db_manager
 import vector_store
@@ -6,12 +7,39 @@ import ai_helper
 import pdf_generator
 from generator import genereaza_handbook
 
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.4.0"
+ADMIN_USER = os.getenv("ADMIN_USER", "sebastian").strip().lower()
+
+
+def _get_authenticated_user() -> str:
+    """Detectează userul autentificat din header-ul Caddy Basic Auth (sau ADMIN_USER pe LAN local)."""
+    try:
+        headers = st.context.headers
+        if headers:
+            lower_headers = {k.lower(): v for k, v in headers.items()}
+            remote_user = lower_headers.get("x-remote-user") or lower_headers.get("x-forwarded-user")
+            if remote_user and remote_user.strip():
+                return remote_user.strip().lower()
+            auth = lower_headers.get("authorization", "")
+            if auth.lower().startswith("basic "):
+                decoded = base64.b64decode(auth.split(" ", 1)[1].strip()).decode("utf-8", errors="ignore")
+                if ":" in decoded:
+                    user = decoded.split(":", 1)[0].strip().lower()
+                    if user:
+                        return user
+    except Exception:
+        pass
+    return ADMIN_USER
 
 
 @st.cache_data(show_spinner=False)
 def _build_readme_pdf_cached(readme_text: str, mtime: float) -> bytes:
     return pdf_generator.generate_course_pdf(f"Cloud & DevOps Career Hub {APP_VERSION} - Documentație", readme_text)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_gemini_models(api_key_hash: str, api_key: str) -> list:
+    return ai_helper.get_available_gemini_models(api_key=api_key)
 
 
 # --- Configurare Pagină ---
@@ -90,11 +118,82 @@ st.markdown("""
 # --- Sincronizare automată dezactivată la startup pentru a preveni blocarea ---
 # Sincronizarea folderului 'documente' se face manual din Sidebar.
 
+# --- Identificare User (Caddy Basic Auth / LAN Local) ---
+current_user = _get_authenticated_user()
+is_admin = (current_user == ADMIN_USER)
+
 # --- Sidebar ---
 st.sidebar.markdown("## ⚙️ Configurări")
 
+role_label = "Admin" if is_admin else "Invitat"
+st.sidebar.caption(f"👤 Autentificat ca: **`{current_user}`** ({role_label})")
+
+# --- Cheie Google Gemini API per sesiune ---
+with st.sidebar.expander("🔑 Cheie Google Gemini API", expanded=(not is_admin and not st.session_state.get("user_gemini_api_key"))):
+    if is_admin:
+        user_key_input = st.text_input(
+            "Cheie Gemini personală (opțional):",
+            value=st.session_state.get("user_gemini_api_key", ""),
+            type="password",
+            key="sidebar_api_key_input",
+            help="Dacă lași gol, se folosește cheia serverului din .env. Dacă introduci o cheie, se aplică doar sesiunii tale."
+        )
+        st.session_state["user_gemini_api_key"] = user_key_input.strip()
+        if st.session_state["user_gemini_api_key"]:
+            st.success("✅ Folosești cheia ta de sesiune.")
+        elif os.getenv("GOOGLE_API_KEY"):
+            st.info("🔐 Folosești cheia implicită din `.env`.")
+        else:
+            st.warning("⚠️ Nu există cheie în `.env` — introdu o cheie mai sus.")
+    else:
+        st.markdown(
+            "Biblioteca de documente este **comună**, dar fiecare utilizator își folosește **propria cheie Google Gemini API** "
+            "(gratuită din [Google AI Studio](https://aistudio.google.com/apikey))."
+        )
+        user_key_input = st.text_input(
+            "Introdu cheia ta Gemini API:",
+            value=st.session_state.get("user_gemini_api_key", ""),
+            type="password",
+            placeholder="AIza...",
+            key="sidebar_api_key_input",
+            help="Cheia rămâne exclusiv în memoria sesiunii tale din browser și nu se salvează pe server."
+        )
+        st.session_state["user_gemini_api_key"] = user_key_input.strip()
+        if st.session_state["user_gemini_api_key"]:
+            st.success("✅ Cheia ta este activă (doar pentru sesiunea ta).")
+        else:
+            st.warning("⚠️ Introdu cheia ta Gemini API ca să poți folosi Chat RAG, Analiza JD, Manualele și Quiz-urile.")
+
+# Rezolvare cheie activă: invitații NU primesc niciodată cheia serverului din .env
+if is_admin:
+    active_api_key = st.session_state.get("user_gemini_api_key", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
+else:
+    active_api_key = st.session_state.get("user_gemini_api_key", "").strip()
+
+
+def has_active_api_key() -> bool:
+    if active_api_key:
+        return True
+    st.warning(
+        "🔑 Pentru a folosi funcțiile AI, introdu **cheia ta Google Gemini API** în Sidebar (meniul din stânga → **🔑 Cheie Google Gemini API**). "
+        "Poți genera una gratuit în 30 de secunde din [Google AI Studio](https://aistudio.google.com/apikey)."
+    )
+    return False
+
+
 # Selectare Model Dinamică
-available_models = ai_helper.get_available_gemini_models()
+if active_api_key:
+    import hashlib
+    key_hash = hashlib.sha256(active_api_key.encode("utf-8")).hexdigest()[:12]
+    available_models = _cached_gemini_models(key_hash, active_api_key)
+else:
+    available_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash"
+    ]
 default_idx = 0
 
 selected_model = st.sidebar.selectbox(
@@ -104,38 +203,40 @@ selected_model = st.sidebar.selectbox(
     help="Modelele sunt ordonate automat după disponibilitate și latență. În caz de supraîncărcare (503), aplicația folosește automat fallback pe modele active."
 )
 
-
-
-# Sincronizare manuală fișiere în fundal
+# Sincronizare manuală fișiere în fundal (doar Admin)
 import threading
 
-if st.sidebar.button("🔄 Scanează folderul local"):
-    if not vector_store.is_indexing:
-        thread = threading.Thread(target=vector_store.sync_local_directory, args=("documente",))
-        thread.daemon = True
-        thread.start()
-        st.sidebar.success("🚀 Scanarea a început în fundal! Pagina rămâne utilizabilă.")
-        st.rerun()
-    else:
-        st.sidebar.warning("Scanarea este deja în curs!")
+if is_admin:
+    if st.sidebar.button("🔄 Scanează folderul local"):
+        if not active_api_key:
+            st.sidebar.warning("Configurează o cheie Gemini API înainte de indexare.")
+        elif not vector_store.is_indexing:
+            thread = threading.Thread(target=vector_store.sync_local_directory, args=("documente", active_api_key))
+            thread.daemon = True
+            thread.start()
+            st.sidebar.success("🚀 Scanarea a început în fundal! Pagina rămâne utilizabilă.")
+            st.rerun()
+        else:
+            st.sidebar.warning("Scanarea este deja în curs!")
 
-# Afișare status progres
-if vector_store.is_indexing:
-    st.sidebar.info(f"⏳ {vector_store.indexing_progress}")
-    if st.sidebar.button("🔄 Actualizează Stadiu"):
-        st.rerun()
-elif vector_store.indexing_progress:
-    st.sidebar.success(f"💡 Status: {vector_store.indexing_progress}")
+    # Afișare status progres
+    if vector_store.is_indexing:
+        st.sidebar.info(f"⏳ {vector_store.indexing_progress}")
+        if st.sidebar.button("🔄 Actualizează Stadiu"):
+            st.rerun()
+    elif vector_store.indexing_progress:
+        st.sidebar.success(f"💡 Status: {vector_store.indexing_progress}")
 
-# Listare documente indexate în Sidebar
+# Listare documente indexate în Sidebar (comună pentru toți)
 st.sidebar.markdown("---")
-with st.sidebar.expander("📚 Biblioteca ta indexată", expanded=False):
+with st.sidebar.expander("📚 Biblioteca comună indexată", expanded=False):
     docs = db_manager.get_all_documents()
     if docs:
+        st.caption(f"{len(docs)} documente disponibile pentru Chat RAG:")
         for doc in docs:
             st.write(f"📄 {doc['filename']}")
     else:
-        st.write("Niciun document indexat încă. Pune fișiere PDF/MD în folderul `documente` sau încarcă-le în tab-ul Bibliotecă.")
+        st.write("Niciun document indexat încă.")
 
 # Subsol Sidebar (Metadata)
 st.sidebar.markdown("---")
@@ -180,17 +281,18 @@ with tab_chat:
             
     # Input chat
     if prompt := st.chat_input("Exemplu: Cum configurez un cluster K8s multi-master pe AWS?"):
-        # Mesaj utilizator
-        with st.chat_message("user"):
-            st.markdown(prompt)
-        st.session_state.chat_history.append({"role": "user", "content": prompt})
-        
-        # Răspuns AI
-        with st.chat_message("assistant"):
-            with st.spinner("AI-ul caută în bibliotecă și formulează răspunsul..."):
-                raspuns = ai_helper.ask_ai_with_rag(prompt, selected_model)
-                st.markdown(raspuns)
-        st.session_state.chat_history.append({"role": "assistant", "content": raspuns})
+        if has_active_api_key():
+            # Mesaj utilizator
+            with st.chat_message("user"):
+                st.markdown(prompt)
+            st.session_state.chat_history.append({"role": "user", "content": prompt})
+            
+            # Răspuns AI
+            with st.chat_message("assistant"):
+                with st.spinner("AI-ul caută în bibliotecă și formulează răspunsul..."):
+                    raspuns = ai_helper.ask_ai_with_rag(prompt, selected_model, api_key=active_api_key)
+                    st.markdown(raspuns)
+            st.session_state.chat_history.append({"role": "assistant", "content": raspuns})
 
 # ==========================================
 # 2. TAB: ANALIZATOR JOB DESCRIPTIONS
@@ -237,15 +339,17 @@ with tab_jd:
     )
     
     if st.button("Analizează Job Description"):
-        if jd_title and jd_content:
+        if not has_active_api_key():
+            pass
+        elif jd_title and jd_content:
             with st.spinner("Gemini analizează fișa de post și generează planul..."):
-                rezultat = ai_helper.analyze_job_description(jd_title, jd_content, selected_model)
+                rezultat = ai_helper.analyze_job_description(jd_title, jd_content, selected_model, api_key=active_api_key, owner=current_user)
                 
             if rezultat and "tech_stack" in rezultat and rezultat["tech_stack"] != ["Eroare analiza"]:
                 st.success("✅ Analiză inițială finalizată!")
                 
                 # Găsim ID-ul jobului din DB pentru a genera materialele specifice
-                jds_list = db_manager.get_all_job_descriptions()
+                jds_list = db_manager.get_all_job_descriptions(owner=current_user)
                 if jds_list:
                     latest_jd = jds_list[0]
                     new_jd_id = latest_jd["id"]
@@ -253,7 +357,7 @@ with tab_jd:
                     
                     if autogen_materials:
                         with st.spinner("AI-ul generează Notele de curs, Laboratoarele practice și Testul grilă... (durează ~30-45 secunde)"):
-                            success = ai_helper.generate_job_course_materials(new_jd_id, jd_title, tech_stack_str, selected_model)
+                            success = ai_helper.generate_job_course_materials(new_jd_id, jd_title, tech_stack_str, selected_model, api_key=active_api_key, owner=current_user)
                             if success:
                                 st.success("🎉 Proiect creat! Toate materialele de curs, laboratoarele și chestionarul au fost salvate.")
                             else:
@@ -269,10 +373,10 @@ with tab_jd:
         else:
             st.warning("Te rog introdu atât titlul, cât și conținutul fișei de post!")
             
-    # Istoric JD-uri analizate anterior
+    # Istoric JD-uri analizate anterior (filtrat per utilizator)
     st.markdown("---")
     st.subheader("📋 Istoric Job-uri Analizate")
-    jds = db_manager.get_all_job_descriptions()
+    jds = db_manager.get_all_job_descriptions(owner=current_user)
     if jds:
         st.info("💡 Toate materialele generate pentru joburile de mai jos sunt salvate și pot fi studiate interactiv în tab-ul **📁 Proiecte de Pregătire**.")
         for jd in jds:
@@ -295,11 +399,10 @@ with tab_jd:
                     st.write("**Materiale generate:** Niciunul")
                     
                 if st.button("Șterge Proiect", key=f"del_jd_{jd['id']}"):
-                    db_manager.delete_job_description(jd['id'])
-                    # Ștergem și folderul local dacă există
-                    import shutil
-                    if os.path.exists(job_dir):
-                        shutil.rmtree(job_dir)
+                    if db_manager.delete_job_description(jd['id'], owner=current_user):
+                        import shutil
+                        if os.path.exists(job_dir):
+                            shutil.rmtree(job_dir)
                     st.rerun()
     else:
         st.write("Încă nu ai analizat nicio fișă de post.")
@@ -311,7 +414,7 @@ with tab_projects:
     st.header("📁 Proiectele Tale de Pregătire")
     st.write("Aici găsești toate joburile analizate organizate ca proiecte complete de studiu. Fiecare proiect include planul de studiu, manuale/note de curs, laboratoare practice și chestionare interactive.")
     
-    jds = db_manager.get_all_job_descriptions()
+    jds = db_manager.get_all_job_descriptions(owner=current_user)
     if not jds:
         st.info("Momentan nu ai niciun proiect salvat. Mergi la tab-ul **📋 Analizator Job Descriptions** pentru a analiza un Job Description și a genera un proiect.")
     else:
@@ -348,12 +451,13 @@ with tab_projects:
         if not (has_doc and has_labs and has_quiz):
             st.warning("⚠️ Acestui proiect îi lipsesc unele materiale detaliate (Note de curs, laboratoare sau teste).")
             if st.button("🎓 Generează Materiale Complete Acum", key=f"gen_proj_materials_{jd_id}"):
-                with st.spinner("AI-ul generează cursul detaliat, laboratoarele practice și testul grilă... (durează ~30-45 secunde)"):
-                    if ai_helper.generate_job_course_materials(jd_id, title, tech_stack, selected_model):
-                        st.success("✅ Toate materialele au fost generate cu succes!")
-                        st.rerun()
-                    else:
-                        st.error("A apărut o eroare la generarea materialelor.")
+                if has_active_api_key():
+                    with st.spinner("AI-ul generează cursul detaliat, laboratoarele practice și testul grilă... (durează ~30-45 secunde)"):
+                        if ai_helper.generate_job_course_materials(jd_id, title, tech_stack, selected_model, api_key=active_api_key, owner=current_user):
+                            st.success("✅ Toate materialele au fost generate cu succes!")
+                            st.rerun()
+                        else:
+                            st.error("A apărut o eroare la generarea materialelor.")
             st.markdown("---")
             
         # Opțiune descărcare pachet complet PDF Ebook
@@ -525,15 +629,15 @@ with tab_projects:
                                     
                             # Căutăm ID-ul testului în DB pentru istoric
                             quiz_id = None
-                            db_quizzes = db_manager.get_all_quizzes()
+                            db_quizzes = db_manager.get_all_quizzes(owner=current_user)
                             for q_db in db_quizzes:
                                 if q_db["subject"] == f"Job: {title}":
                                     quiz_id = q_db["id"]
                                     break
                             if not quiz_id:
-                                quiz_id = db_manager.add_quiz(f"Job: {title}", questions)
+                                quiz_id = db_manager.add_quiz(f"Job: {title}", questions, owner=current_user)
                                 
-                            db_manager.add_quiz_history(quiz_id, score, total)
+                            db_manager.add_quiz_history(quiz_id, score, total, owner=current_user)
                             st.success(f"Test finalizat! Scorul tău: {score} / {total}")
                             st.rerun()
                     else:
@@ -550,7 +654,7 @@ with tab_projects:
                                 st.rerun()
                                 
                         st.markdown("#### 📈 Istoric Încercări pentru acest Proiect")
-                        history = db_manager.get_quiz_history()
+                        history = db_manager.get_quiz_history(owner=current_user)
                         proj_history = [h for h in history if h["subject"] == f"Job: {title}"]
                         if proj_history:
                             for item in proj_history:
@@ -564,99 +668,110 @@ with tab_projects:
                 st.info("Chestionarul nu a fost generat încă. Apasă pe butonul de mai sus pentru a-l genera.")
 
 # ==========================================
-# 3. TAB: BIBLIOTECĂ DOCUMENTE
+# 4. TAB: BIBLIOTECĂ DOCUMENTE (COMUNĂ)
 # ==========================================
 with tab_library:
-    st.header("📚 Administrare Documente")
-    st.write("Aici poți încărca manual fișiere PDF, Markdown sau Text (ex: cărți tehnice, notițe personale, ghiduri). Acestea vor fi citite și indexate de AI pentru căutarea inteligentă.")
-    
-    uploaded_files = st.file_uploader("Încarcă documente noi (PDF, MD, TXT):", type=["pdf", "md", "txt"], accept_multiple_files=True)
-    
-    if uploaded_files:
-        if st.button("Indexează Documentele Selectate"):
-            success_count = 0
-            fail_count = 0
-            
-            with st.spinner(f"Se procesează și se indexează {len(uploaded_files)} fișiere..."):
-                for uploaded_file in uploaded_files:
-                    save_path = os.path.join("documente", uploaded_file.name)
-                    try:
-                        with open(save_path, "wb") as f:
-                            f.write(uploaded_file.getbuffer())
-                        
-                        if vector_store.index_file(save_path):
-                            success_count += 1
-                        else:
-                            fail_count += 1
-                    except Exception as e:
-                        st.error(f"Eroare la salvarea fișierului {uploaded_file.name}: {e}")
-                        fail_count += 1
-            
-            if success_count > 0:
-                st.success(f"✅ S-au indexat cu succes {success_count} fișiere!")
-            if fail_count > 0:
-                st.error(f"❌ {fail_count} fișiere nu au putut fi indexate.")
-            st.rerun()
+    st.header("📚 Bibliotecă Comună de Documente")
+    if is_admin:
+        st.write("Aici poți încărca manual fișiere PDF, Markdown sau Text (ex: cărți tehnice, notițe personale, ghiduri). Acestea vor fi citite și indexate de AI pentru toți utilizatorii.")
+        uploaded_files = st.file_uploader("Încarcă documente noi (PDF, MD, TXT):", type=["pdf", "md", "txt"], accept_multiple_files=True)
+        
+        if uploaded_files:
+            if st.button("Indexează Documentele Selectate"):
+                if has_active_api_key():
+                    success_count = 0
+                    fail_count = 0
+                    
+                    with st.spinner(f"Se procesează și se indexează {len(uploaded_files)} fișiere..."):
+                        for uploaded_file in uploaded_files:
+                            save_path = os.path.join("documente", uploaded_file.name)
+                            try:
+                                with open(save_path, "wb") as f:
+                                    f.write(uploaded_file.getbuffer())
+                                
+                                if vector_store.index_file(save_path, api_key=active_api_key):
+                                    success_count += 1
+                                else:
+                                    fail_count += 1
+                            except Exception as e:
+                                st.error(f"Eroare la salvarea fișierului {uploaded_file.name}: {e}")
+                                fail_count += 1
+                    
+                    if success_count > 0:
+                        st.success(f"✅ S-au indexat cu succes {success_count} fișiere!")
+                    if fail_count > 0:
+                        st.error(f"❌ {fail_count} fișiere nu au putut fi indexate.")
+                    st.rerun()
+    else:
+        st.info("📚 Această bibliotecă tehnică este partajată în mod **read-only**. Poți interoga toate documentele indexate în tab-ul **💬 AI Copilot (Chat RAG)** folosind cheia ta Google Gemini API din Sidebar.")
                     
     st.markdown("---")
     
-    with st.expander("📄 Fișiere înregistrate în bibliotecă", expanded=False):
+    with st.expander("📄 Fișiere înregistrate în bibliotecă", expanded=(not is_admin)):
         all_docs = db_manager.get_all_documents()
         if all_docs:
             for doc in all_docs:
-                col1, col2 = st.columns([4, 1])
-                with col1:
-                    st.write(f"**{doc['filename']}** ({doc['file_type']}) — adăugat la {doc['uploaded_at']}")
-                with col2:
-                    if st.button("Șterge document", key=f"del_doc_{doc['id']}"):
-                        # Șterge din DB
-                        db_manager.delete_document(doc['id'])
-                        # Șterge și fișierul fizic dacă există local
-                        local_path = os.path.join("documente", doc['filename'])
-                        if os.path.exists(local_path):
-                            os.remove(local_path)
-                        st.success("Document eliminat.")
-                        st.rerun()
+                if is_admin:
+                    col1, col2 = st.columns([4, 1])
+                    with col1:
+                        st.write(f"**{doc['filename']}** ({doc['file_type']}) — adăugat la {doc['uploaded_at']}")
+                    with col2:
+                        if st.button("Șterge document", key=f"del_doc_{doc['id']}"):
+                            db_manager.delete_document(doc['id'])
+                            local_path = os.path.join("documente", doc['filename'])
+                            if os.path.exists(local_path):
+                                os.remove(local_path)
+                            st.success("Document eliminat.")
+                            st.rerun()
+                else:
+                    st.write(f"📄 **{doc['filename']}** ({doc['file_type']})")
         else:
             st.write("Biblioteca este goală în acest moment.")
         
     st.markdown("---")
     
     with st.expander("🔗 Link-uri către Storage-uri Externe (Google Drive, Digi Storage, etc.)", expanded=False):
-        st.write("Salvează legături rapide către folderele tale din Cloud (Google Drive, Digi Storage, Dropbox etc.) pentru a le accesa cu ușurință.")
-        
-        col_l1, col_l2 = st.columns([2, 3])
-        with col_l1:
-            st.markdown("##### Adaugă un link nou")
-            link_name = st.text_input("Nume Storage (ex: Digi Storage - Cărți DevOps):", key="storage_link_name")
-            link_url = st.text_input("URL Link (ex: https://storage.rcs-rds.ro/...):", key="storage_link_url")
-            if st.button("Adaugă Link Storage"):
-                if link_name and link_url:
-                    if not link_url.startswith(("http://", "https://")):
-                        link_url = "https://" + link_url
-                    db_manager.add_storage_link(link_name, link_url)
-                    st.success(f"✅ Adăugat cu succes: {link_name}")
-                    st.rerun()
+        if is_admin:
+            st.write("Salvează legături rapide către folderele tale din Cloud (Google Drive, Digi Storage, Dropbox etc.) pentru a le accesa cu ușurință.")
+            col_l1, col_l2 = st.columns([2, 3])
+            with col_l1:
+                st.markdown("##### Adaugă un link nou")
+                link_name = st.text_input("Nume Storage (ex: Digi Storage - Cărți DevOps):", key="storage_link_name")
+                link_url = st.text_input("URL Link (ex: https://storage.rcs-rds.ro/...):", key="storage_link_url")
+                if st.button("Adaugă Link Storage"):
+                    if link_name and link_url:
+                        if not link_url.startswith(("http://", "https://")):
+                            link_url = "https://" + link_url
+                        db_manager.add_storage_link(link_name, link_url)
+                        st.success(f"✅ Adăugat cu succes: {link_name}")
+                        st.rerun()
+                    else:
+                        st.warning("Te rog introdu atât numele, cât și link-ul!")
+                        
+            with col_l2:
+                st.markdown("##### Link-uri Salvate")
+                links = db_manager.get_all_storage_links()
+                if links:
+                    for l in links:
+                        c_l1, c_l2 = st.columns([4, 1])
+                        with c_l1:
+                            st.markdown(f"🌐 **[{l['name']}]({l['url']})**")
+                        with c_l2:
+                            if st.button("Șterge", key=f"del_link_{l['id']}"):
+                                db_manager.delete_storage_link(l['id'])
+                                st.rerun()
                 else:
-                    st.warning("Te rog introdu atât numele, cât și link-ul!")
-                    
-        with col_l2:
-            st.markdown("##### Link-uri Salvate")
+                    st.write("Nu ai salvat niciun link extern încă.")
+        else:
             links = db_manager.get_all_storage_links()
             if links:
                 for l in links:
-                    c_l1, c_l2 = st.columns([4, 1])
-                    with c_l1:
-                        st.markdown(f"🌐 **[{l['name']}]({l['url']})**")
-                    with c_l2:
-                        if st.button("Șterge", key=f"del_link_{l['id']}"):
-                            db_manager.delete_storage_link(l['id'])
-                            st.rerun()
+                    st.markdown(f"🌐 **[{l['name']}]({l['url']})**")
             else:
-                st.write("Nu ai salvat niciun link extern încă.")
+                st.write("Nu există link-uri externe salvate.")
 
 # ==========================================
-# 4. TAB: LABORATOARE & MANUALE (PĂSTREAZĂ FUNCȚIONALITATEA ORIGINALĂ)
+# 5. TAB: LABORATOARE & MANUALE
 # ==========================================
 with tab_labs:
     st.header("🧪 Generare Manuale & Laboratoare")
@@ -665,22 +780,25 @@ with tab_labs:
     # Input principal pentru handbook
     subiect_handbook = st.text_input("Subiectul dorit (ex: K8s Pod Troubleshooting, Linux Networking):", "")
     
-    if st.button("Generează și Salvează", key="btn_gen_handbook"):
-        if subiect_handbook:
+    btn_hb_label = "Generează și Salvează" if is_admin else "Generează Manual"
+    if st.button(btn_hb_label, key="btn_gen_handbook"):
+        if not has_active_api_key():
+            pass
+        elif subiect_handbook:
             with st.spinner(f"Gemini generează handbook-ul pentru {subiect_handbook}..."):
-                # Chemăm funcția originală din generator.py
-                rezultat = genereaza_handbook(subiect_handbook)
+                rezultat = genereaza_handbook(subiect_handbook, model=selected_model, api_key=active_api_key)
                 
                 # Afișăm pe ecran
                 st.markdown("---")
                 st.markdown(rezultat)
                 
-                # Salvăm automat fișierul MD în folderul proiectului
                 nume_fisier = f"{subiect_handbook.replace(' ', '_').replace('/', '_')}.md"
-                with open(nume_fisier, "w") as f:
-                    f.write(rezultat)
-                
-                st.success(f"✅ Generat cu succes! Fișierul a fost salvat local ca: {nume_fisier}")
+                if is_admin:
+                    with open(nume_fisier, "w", encoding="utf-8") as f:
+                        f.write(rezultat)
+                    st.success(f"✅ Generat cu succes! Fișierul a fost salvat local ca: {nume_fisier}")
+                else:
+                    st.success("✅ Generat cu succes! Îl poți descărca mai jos în format Markdown sau PDF.")
                 
                 # Ofertă de download MD și PDF
                 col_hb1, col_hb2 = st.columns(2)
@@ -741,14 +859,16 @@ with tab_quizzes:
             quiz_num_q = st.slider("Număr de întrebări:", min_value=3, max_value=10, value=5)
             
         if st.button("Generează Chestionar"):
-            if quiz_subject:
+            if not has_active_api_key():
+                pass
+            elif quiz_subject:
                 with st.spinner("Se generează întrebările grilă..."):
-                    questions = ai_helper.generate_quiz(quiz_subject, quiz_num_q, selected_model)
+                    questions = ai_helper.generate_quiz(quiz_subject, quiz_num_q, selected_model, api_key=active_api_key, owner=current_user)
                     if questions:
                         st.session_state.current_quiz = {
                             "subject": quiz_subject,
                             "questions": questions,
-                            "quiz_id": db_manager.get_all_quizzes()[0]["id"]  # Luăm ultimul ID generat
+                            "quiz_id": db_manager.get_all_quizzes(owner=current_user)[0]["id"]
                         }
                         st.session_state.answers = {}
                         st.session_state.quiz_submitted = False
@@ -756,8 +876,8 @@ with tab_quizzes:
                     else:
                         st.error("Eroare la generarea întrebărilor. Încearcă din nou.")
     else:
-        # Preluăm toate joburile din DB
-        jds_list = db_manager.get_all_job_descriptions()
+        # Preluăm joburile utilizatorului din DB
+        jds_list = db_manager.get_all_job_descriptions(owner=current_user)
         # Filtrăm cele care au quiz.json local
         available_proj_quizzes = []
         for jd in jds_list:
@@ -775,18 +895,19 @@ with tab_quizzes:
             if st.button("Încarcă Testul Proiectului"):
                 job_dir = f"invatare/job_{selected_p['id']}"
                 try:
+                    import json
                     with open(os.path.join(job_dir, "quiz.json"), "r", encoding="utf-8") as f:
                         questions = json.load(f)
                     
                     # Căutăm ID-ul testului în DB sau îl adăugăm
                     quiz_id = None
-                    db_quizzes = db_manager.get_all_quizzes()
+                    db_quizzes = db_manager.get_all_quizzes(owner=current_user)
                     for q_db in db_quizzes:
                         if q_db["subject"] == f"Job: {selected_p['title']}":
                             quiz_id = q_db["id"]
                             break
                     if not quiz_id:
-                        quiz_id = db_manager.add_quiz(f"Job: {selected_p['title']}", questions)
+                        quiz_id = db_manager.add_quiz(f"Job: {selected_p['title']}", questions, owner=current_user)
                         
                     st.session_state.current_quiz = {
                         "subject": f"Job: {selected_p['title']}",
@@ -853,7 +974,7 @@ with tab_quizzes:
                         score += 1
                         
                 # Salvare în istoric DB
-                db_manager.add_quiz_history(st.session_state.current_quiz["quiz_id"], score, total)
+                db_manager.add_quiz_history(st.session_state.current_quiz["quiz_id"], score, total, owner=current_user)
                 
                 st.success(f"Test finalizat! Scorul tău: {score} / {total}")
                 st.rerun()
@@ -867,7 +988,7 @@ with tab_quizzes:
     # Istoric scoruri teste
     st.markdown("---")
     st.subheader("📈 Istoric Rezultate Chestionare")
-    history = db_manager.get_quiz_history()
+    history = db_manager.get_quiz_history(owner=current_user)
     if history:
         for item in history[:10]: # Primele 10 cele mai recente
             col_h1, col_h2, col_h3 = st.columns(3)
@@ -889,7 +1010,7 @@ with tab_docs:
     st.write("Documentația completă a aplicației este citită live din `README.md`, împreună cu starea curentă a instanței tale.")
 
     # Statistici live ale instanței
-    stats = db_manager.get_db_stats()
+    stats = db_manager.get_db_stats(owner=current_user)
     disk_files = len([f for f in os.listdir("documente") if f.lower().endswith((".pdf", ".md", ".txt"))]) if os.path.exists("documente") else 0
 
     col_m1, col_m2, col_m3, col_m4 = st.columns(4)

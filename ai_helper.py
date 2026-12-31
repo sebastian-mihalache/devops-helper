@@ -11,10 +11,9 @@ import vector_store
 
 load_dotenv()
 
-# Configuram clientul GenAI
-client = genai.Client(
-    api_key=os.getenv("GOOGLE_API_KEY")
-)
+# Client implicit pentru admin (din .env)
+_default_api_key = os.getenv("GOOGLE_API_KEY")
+client = genai.Client(api_key=_default_api_key) if _default_api_key else None
 
 FALLBACK_MODELS = [
     "gemini-3.5-flash-lite",
@@ -44,14 +43,23 @@ class QuizQuestion(BaseModel):
 class QuizContainer(BaseModel):
     questions: List[QuizQuestion] = Field(description="Lista întrebărilor generate")
 
-def get_gemini_client():
-    return client
+def get_gemini_client(api_key: str = None):
+    """Returnează un client GenAI izolat pentru cheia primită (nu partajează cheia între sesiuni)."""
+    if api_key and api_key.strip():
+        return genai.Client(api_key=api_key.strip())
+    if client is not None:
+        return client
+    env_key = os.getenv("GOOGLE_API_KEY")
+    if env_key:
+        return genai.Client(api_key=env_key)
+    raise ValueError("Nu este configurată nicio cheie Google Gemini API. Introdu cheia ta în Sidebar.")
 
-def generate_content_with_retry(model: str, contents, config=None, fallback_models: list = None):
+def generate_content_with_retry(model: str, contents, config=None, fallback_models: list = None, api_key: str = None):
     """
     Apelează client.models.generate_content cu retry și fallback automat pe modele stabile
     în caz de erori tranzitorii (503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, rate-limits).
     """
+    active_client = get_gemini_client(api_key)
     if fallback_models is None:
         fallback_models = FALLBACK_MODELS
         
@@ -63,7 +71,7 @@ def generate_content_with_retry(model: str, contents, config=None, fallback_mode
     last_err = None
     for cand in candidates:
         try:
-            return client.models.generate_content(
+            return active_client.models.generate_content(
                 model=cand,
                 contents=contents,
                 config=config
@@ -81,7 +89,7 @@ def generate_content_with_retry(model: str, contents, config=None, fallback_mode
             if config and getattr(config, 'response_schema', None) is not None:
                 try:
                     fallback_config = types.GenerateContentConfig(response_mime_type="application/json")
-                    return client.models.generate_content(
+                    return active_client.models.generate_content(
                         model=cand,
                         contents=contents,
                         config=fallback_config
@@ -129,7 +137,7 @@ def parse_json_safely(text: str):
                 pass
         raise
 
-def get_available_gemini_models() -> list:
+def get_available_gemini_models(api_key: str = None) -> list:
     """Descoperă dinamic modelele de generare text disponibile în API-ul Gemini al utilizatorului."""
     default_models = [
         "gemini-3.5-flash-lite",
@@ -139,8 +147,9 @@ def get_available_gemini_models() -> list:
         "gemini-3.6-flash"
     ]
     try:
+        active_client = get_gemini_client(api_key)
         live_models = []
-        for m in client.models.list():
+        for m in active_client.models.list():
             name = getattr(m, 'name', '')
             if name.startswith("models/"):
                 name = name.replace("models/", "")
@@ -164,10 +173,10 @@ def get_available_gemini_models() -> list:
     except Exception:
         return default_models
 
-def ask_ai_with_rag(query: str, model: str = "gemini-2.5-flash") -> str:
+def ask_ai_with_rag(query: str, model: str = "gemini-2.5-flash", api_key: str = None) -> str:
     """Interoghează AI-ul oferind ca context fragmentele relevante găsite în cărți."""
-    # 1. Căutăm fragmente similare pe disc/DB
-    similar_chunks = vector_store.search_similar_chunks(query, top_k=5)
+    # 1. Căutăm fragmente similare pe disc/DB folosind cheia sesiunii curente
+    similar_chunks = vector_store.search_similar_chunks(query, top_k=5, api_key=api_key)
     
     context = ""
     sources = []
@@ -212,6 +221,7 @@ Răspunde clar, structurat (folosește Markdown, liste și blocuri de cod unde e
         response = generate_content_with_retry(
             model=model,
             contents=prompt,
+            api_key=api_key,
         )
         answer = response.text
         if sources:
@@ -220,7 +230,7 @@ Răspunde clar, structurat (folosește Markdown, liste și blocuri de cod unde e
     except Exception as e:
         return f"A apărut o eroare la apelarea modelului Gemini: {e}"
 
-def analyze_job_description(title: str, jd_text: str, model: str = "gemini-2.5-flash") -> dict:
+def analyze_job_description(title: str, jd_text: str, model: str = "gemini-2.5-flash", api_key: str = None, owner: str = "sebastian") -> dict:
     """Analizează o fișă de post (JD) și returnează tehnologiile și planul de studiu."""
     prompt = f"""Ești un expert de top în Recrutare Tehnică și DevOps/Cloud Architecture. 
 Analizează următoarea fișă de post (Job Description) intitulată: "{title}".
@@ -241,7 +251,8 @@ Te rog să generezi un răspuns în format JSON valid care să conțină exact u
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=JobAnalysis
-            )
+            ),
+            api_key=api_key,
         )
         
         data = parse_json_safely(response.text)
@@ -255,7 +266,7 @@ Te rog să generezi un răspuns în format JSON valid care să conțină exact u
             else:
                 study_plan_full += f"\n**Q{idx+1}: {q}**\n"
                 
-        db_manager.add_job_description(title, jd_text, tech_stack_str, study_plan_full)
+        db_manager.add_job_description(title, jd_text, tech_stack_str, study_plan_full, owner=owner)
         
         return data
     except Exception as e:
@@ -267,7 +278,7 @@ Te rog să generezi un răspuns în format JSON valid care să conțină exact u
             "interview_prep": []
         }
 
-def generate_quiz(subject: str, num_questions: int = 5, model: str = "gemini-2.5-flash") -> list:
+def generate_quiz(subject: str, num_questions: int = 5, model: str = "gemini-2.5-flash", api_key: str = None, owner: str = "sebastian") -> list:
     """Generează un set de întrebări grilă (quiz) pe baza unui subiect DevOps."""
     prompt = f"""Ești un evaluator tehnic DevOps. Generează un chestionar (quiz) cu {num_questions} întrebări grilă despre: "{subject}".
 Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură opțiune corectă."""
@@ -278,7 +289,8 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=QuizContainer
-            )
+            ),
+            api_key=api_key,
         )
         
         parsed = parse_json_safely(response.text)
@@ -290,14 +302,14 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
             questions = []
         
         # Salvăm chestionarul în baza de date
-        db_manager.add_quiz(subject, questions)
+        db_manager.add_quiz(subject, questions, owner=owner)
         
         return questions
     except Exception as e:
         print(f"Eroare la generarea quiz-ului: {e}")
         return []
 
-def generate_job_course_materials(jd_id: int, title: str, tech_stack: str, model: str = "gemini-2.5-flash") -> bool:
+def generate_job_course_materials(jd_id: int, title: str, tech_stack: str, model: str = "gemini-2.5-flash", api_key: str = None, owner: str = "sebastian") -> bool:
     """Generează note de studiu, laboratoare practice și chestionar dedicate pentru o fișă de post în paralel."""
     import concurrent.futures
     
@@ -325,7 +337,7 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
 
     def call_doc():
         try:
-            res = generate_content_with_retry(model=model, contents=doc_prompt)
+            res = generate_content_with_retry(model=model, contents=doc_prompt, api_key=api_key)
             with open(os.path.join(dir_path, "documentatie.md"), "w", encoding="utf-8") as f:
                 f.write(res.text)
             return True
@@ -335,7 +347,7 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
 
     def call_labs():
         try:
-            res = generate_content_with_retry(model=model, contents=lab_prompt)
+            res = generate_content_with_retry(model=model, contents=lab_prompt, api_key=api_key)
             with open(os.path.join(dir_path, "laboratoare.md"), "w", encoding="utf-8") as f:
                 f.write(res.text)
             return True
@@ -351,7 +363,8 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=QuizContainer
-                )
+                ),
+                api_key=api_key,
             )
             parsed = parse_json_safely(res.text)
             if isinstance(parsed, dict) and "questions" in parsed:
@@ -365,7 +378,7 @@ Fiecare întrebare trebuie să aibă exact 4 opțiuni de răspuns și o singură
                 json.dump(questions, f, indent=2, ensure_ascii=False)
                 
             # Înregistrăm și în DB
-            db_manager.add_quiz(f"Job: {title}", questions)
+            db_manager.add_quiz(f"Job: {title}", questions, owner=owner)
             return True
         except Exception as e:
             print(f"Eroare generare quiz: {e}")

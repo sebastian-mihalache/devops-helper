@@ -78,16 +78,13 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS quiz_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            quiz_id INTEGER,
-            score INTEGER,
-            total_questions INTEGER,
-            completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
-        )
-    """)
+
+    # Migrare sigură (backwards-compatible) pentru suport multi-user (coloana owner)
+    for table in ("job_descriptions", "quizzes", "quiz_history"):
+        cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row["name"] for row in cursor.fetchall()}
+        if "owner" not in cols:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN owner TEXT DEFAULT 'sebastian'")
     
     conn.commit()
     conn.close()
@@ -158,52 +155,72 @@ def get_all_chunks():
 
 # --- Operațiuni Job Descriptions ---
 
-def add_job_description(title, content, tech_stack, study_plan):
+def add_job_description(title, content, tech_stack, study_plan, owner="sebastian"):
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO job_descriptions (title, content, tech_stack, study_plan) VALUES (?, ?, ?, ?)",
-        (title, content, tech_stack, study_plan)
+        "INSERT INTO job_descriptions (title, content, tech_stack, study_plan, owner) VALUES (?, ?, ?, ?, ?)",
+        (title, content, tech_stack, study_plan, owner)
     )
     jd_id = cursor.lastrowid
     conn.commit()
     conn.close()
     return jd_id
 
-def get_all_job_descriptions():
+def get_all_job_descriptions(owner=None):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM job_descriptions ORDER BY created_at DESC")
+    if owner:
+        cursor.execute(
+            "SELECT * FROM job_descriptions WHERE COALESCE(owner, 'sebastian') = ? ORDER BY created_at DESC",
+            (owner,)
+        )
+    else:
+        cursor.execute("SELECT * FROM job_descriptions ORDER BY created_at DESC")
     rows = cursor.fetchall()
     conn.close()
     return [dict(row) for row in rows]
 
-def delete_job_description(jd_id):
+def delete_job_description(jd_id, owner=None):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM job_descriptions WHERE id = ?", (jd_id,))
+    if owner:
+        cursor.execute(
+            "DELETE FROM job_descriptions WHERE id = ? AND COALESCE(owner, 'sebastian') = ?",
+            (jd_id, owner)
+        )
+    else:
+        cursor.execute("DELETE FROM job_descriptions WHERE id = ?", (jd_id,))
+    deleted = cursor.rowcount > 0
     conn.commit()
     conn.close()
+    return deleted
 
 # --- Operațiuni Chestionare ---
 
-def add_quiz(subject, questions):
+def add_quiz(subject, questions, owner="sebastian"):
     conn = get_connection()
     cursor = conn.cursor()
     questions_json = json.dumps(questions)
     cursor.execute(
-        "INSERT INTO quizzes (subject, questions_json) VALUES (?, ?)",
-        (subject, questions_json)
+        "INSERT INTO quizzes (subject, questions_json, owner) VALUES (?, ?, ?)",
+        (subject, questions_json, owner)
     )
     quiz_id = cursor.lastrowid
     conn.commit()
     conn.close()
     return quiz_id
 
-def get_all_quizzes():
+def get_all_quizzes(owner=None):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM quizzes ORDER BY created_at DESC")
+    if owner:
+        cursor.execute(
+            "SELECT * FROM quizzes WHERE COALESCE(owner, 'sebastian') = ? ORDER BY created_at DESC",
+            (owner,)
+        )
+    else:
+        cursor.execute("SELECT * FROM quizzes ORDER BY created_at DESC")
     rows = cursor.fetchall()
     conn.close()
     return [
@@ -211,30 +228,40 @@ def get_all_quizzes():
             "id": row["id"],
             "subject": row["subject"],
             "questions": json.loads(row["questions_json"]),
+            "owner": row["owner"] if "owner" in row.keys() and row["owner"] else "sebastian",
             "created_at": row["created_at"]
         }
         for row in rows
     ]
 
-def add_quiz_history(quiz_id, score, total_questions):
+def add_quiz_history(quiz_id, score, total_questions, owner="sebastian"):
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO quiz_history (quiz_id, score, total_questions) VALUES (?, ?, ?)",
-        (quiz_id, score, total_questions)
+        "INSERT INTO quiz_history (quiz_id, score, total_questions, owner) VALUES (?, ?, ?, ?)",
+        (quiz_id, score, total_questions, owner)
     )
     conn.commit()
     conn.close()
 
-def get_quiz_history():
+def get_quiz_history(owner=None):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT qh.*, q.subject 
-        FROM quiz_history qh 
-        JOIN quizzes q ON qh.quiz_id = q.id 
-        ORDER BY qh.completed_at DESC
-    """)
+    if owner:
+        cursor.execute("""
+            SELECT qh.*, q.subject 
+            FROM quiz_history qh 
+            JOIN quizzes q ON qh.quiz_id = q.id 
+            WHERE COALESCE(qh.owner, 'sebastian') = ?
+            ORDER BY qh.completed_at DESC
+        """, (owner,))
+    else:
+        cursor.execute("""
+            SELECT qh.*, q.subject 
+            FROM quiz_history qh 
+            JOIN quizzes q ON qh.quiz_id = q.id 
+            ORDER BY qh.completed_at DESC
+        """)
     rows = cursor.fetchall()
     conn.close()
     return [dict(row) for row in rows]
@@ -268,13 +295,22 @@ def delete_storage_link(link_id):
     conn.commit()
     conn.close()
 
-def get_db_stats():
+def get_db_stats(owner=None):
     """Returnează rapid statisticile bazei de date fără a încărca embedding-urile în memorie."""
     conn = get_connection()
     cursor = conn.cursor()
     stats = {}
-    for table in ["documents", "document_chunks", "job_descriptions", "quizzes", "quiz_history", "storage_links"]:
+    for table in ["documents", "document_chunks", "storage_links"]:
         cursor.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
+        stats[table] = cursor.fetchone()["cnt"]
+    for table in ["job_descriptions", "quizzes", "quiz_history"]:
+        if owner:
+            cursor.execute(
+                f"SELECT COUNT(*) AS cnt FROM {table} WHERE COALESCE(owner, 'sebastian') = ?",
+                (owner,)
+            )
+        else:
+            cursor.execute(f"SELECT COUNT(*) AS cnt FROM {table}")
         stats[table] = cursor.fetchone()["cnt"]
     conn.close()
     return stats

@@ -1,6 +1,6 @@
 # 🚀 Cloud & DevOps Career Hub
 
-> **Versiune:** `v1.3.0`  
+> **Versiune:** `v1.4.0`  
 > **Autor:** Sebastian MM (`@msecur`)  
 > **Stack:** Python · Streamlit · Google Gemini API · SQLite · RAG Vectorial (`numpy`) · `fpdf2` · Docker
 
@@ -29,9 +29,10 @@
 Aplicația este organizată în **7 tab-uri** principale + un **Sidebar** de configurare:
 
 ### ⚙️ Sidebar (Meniul din stânga)
+- **Identitate & Multi-User (Admin vs. Invitat):** detectează automat userul autentificat prin Caddy (`basic_auth`). Adminul (`sebastian`, configurabil prin `ADMIN_USER`) folosește implicit cheia `.env` și are control complet asupra bibliotecii; ceilalți utilizatori (**Invitați**) accesează **aceeași bibliotecă comună (read-only)** dar își introduc **propria cheie Google Gemini API** (stocată strict în sesiunea browserului lor, niciodată pe server), iar proiectele JD și istoricul de teste sunt separate per user.
 - **Selector dinamic de model Gemini:** interoghează automat API-ul Gemini și listează modelele disponibile ordonate după viteză/stabilitate.
-- **🔄 Scanează folderul local:** pornește indexarea în fundal (*multithreading*) a fișierelor noi adăugate în folderul `documente/` fără a bloca interfața.
-- **📚 Biblioteca ta indexată:** afișează rapid lista tuturor documentelor deja indexate în baza de date vectorială.
+- **🔄 Scanează folderul local (Admin):** pornește indexarea în fundal (*multithreading*) a fișierelor noi adăugate în folderul `documente/` fără a bloca interfața.
+- **📚 Biblioteca comună indexată:** afișează rapid lista tuturor documentelor deja indexate în baza de date vectorială.
 
 ### 1. 💬 AI Copilot (Chat RAG)
 **Cum se folosește:**
@@ -294,6 +295,7 @@ Pentru un backup complet al aplicației sunt suficiente 3 elemente:
 
 ## 📝 Changelog
 
+- **`v1.4.0`** — Suport **Multi-User & Bring-Your-Own-Key (BYOK)**: biblioteca PDF/RAG rămâne comună (read-only pentru invitați), fiecare utilizator autentificat prin Caddy își introduce propria cheie Google Gemini API în sesiunea browserului (fără a consuma cota serverului), proiectele JD și istoricul de teste sunt izolate per user (`owner`), plus `HEALTHCHECK` dinamic și `STREAMLIT_SERVER_BASE_URL_PATH` pentru reverse proxy (`/devops`).
 - **`v1.3.0`** — Documentație completă (`README.md`) integrată live în aplicație (tab nou **📖 Ghid & Documentație** cu statistici live + căutare + export MD/PDF); `Dockerfile` actualizat cu `fonts-dejavu-core` (diacritice PDF pe Linux) și `HEALTHCHECK`; `.dockerignore` optimizat pentru build rapid.
 - **`v1.2.0`** — Export PDF individual și **Ebook Complet** (`pdf_generator.py`), Pydantic Structured Outputs & failover automat pe modele Gemini (`ai_helper.py`), versiune Multi-LLM (`app_v2.py`).
 - **`v1.0.0`** — Versiunea inițială: Chat RAG pe PDF-uri cu SQLite + `numpy`, Analizator JD, generare cursuri/laboratoare/quiz-uri, Docker Compose.

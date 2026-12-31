@@ -7,18 +7,31 @@ import db_manager
 
 load_dotenv()
 
-# Configuram clientul GenAI
-client = genai.Client(
-    api_key=os.getenv("GOOGLE_API_KEY")
-)
+# Client implicit pentru operatiuni server-side (indexare admin)
+_default_api_key = os.getenv("GOOGLE_API_KEY")
+client = genai.Client(api_key=_default_api_key) if _default_api_key else None
 
-def get_embedding(text: str):
+
+def get_client(api_key: str = None):
+    """Returnează un client GenAI izolat pentru cheia specificată (sau clientul implicit din .env)."""
+    if api_key and api_key.strip():
+        return genai.Client(api_key=api_key.strip())
+    if client is not None:
+        return client
+    env_key = os.getenv("GOOGLE_API_KEY")
+    if env_key:
+        return genai.Client(api_key=env_key)
+    raise ValueError("Nu este configurată nicio cheie Google Gemini API.")
+
+
+def get_embedding(text: str, api_key: str = None):
     """Obține embedding-ul (vectorul) pentru un text folosind Gemini API cu retry în caz de rate-limit."""
     import time
+    active_client = get_client(api_key)
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            response = client.models.embed_content(
+            response = active_client.models.embed_content(
                 model="gemini-embedding-2",
                 contents=text
             )
@@ -61,7 +74,7 @@ def extract_text_from_pdf(pdf_path: str) -> str:
         print(f"Eroare la citirea PDF-ului {pdf_path}: {e}")
         return ""
 
-def index_file(file_path: str):
+def index_file(file_path: str, api_key: str = None):
     """
     Extrage textul, generează chunk-urile, 
     calculează embedding-urile și le salvează în SQLite.
@@ -100,7 +113,7 @@ def index_file(file_path: str):
     
     # 4. Generare vectori și salvare chunk-uri
     for idx, chunk in enumerate(chunks):
-        vector = get_embedding(chunk)
+        vector = get_embedding(chunk, api_key=api_key)
         if vector:
             db_manager.add_chunk(doc_id, idx, chunk, vector)
             
@@ -118,9 +131,9 @@ def cosine_similarity(v1, v2):
         return 0.0
     return float(dot_product / (norm_v1 * norm_v2))
 
-def search_similar_chunks(query: str, top_k: int = 5) -> list:
+def search_similar_chunks(query: str, top_k: int = 5, api_key: str = None) -> list:
     """Caută cele mai relevante bucăți de text din baza de date bazat pe o interogare."""
-    query_vector = get_embedding(query)
+    query_vector = get_embedding(query, api_key=api_key)
     if not query_vector:
         return []
         
@@ -154,7 +167,7 @@ def search_similar_chunks(query: str, top_k: int = 5) -> list:
 is_indexing = False
 indexing_progress = ""
 
-def sync_local_directory(directory_path: str = "documente"):
+def sync_local_directory(directory_path: str = "documente", api_key: str = None):
     """Scanează folderul local și indexează automat fișierele noi."""
     global is_indexing, indexing_progress
     if is_indexing:
@@ -180,7 +193,7 @@ def sync_local_directory(directory_path: str = "documente"):
             indexing_progress = f"Indexare {idx+1}/{total_new}: {filename}"
             file_path = os.path.join(directory_path, filename)
             print(f"Fișier nou detectat local: {filename}. Începe indexarea...")
-            if index_file(file_path):
+            if index_file(file_path, api_key=api_key):
                 indexed_count += 1
                 
         indexing_progress = f"Scanare finalizată! S-au indexat {indexed_count} fișiere."

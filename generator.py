@@ -1,7 +1,7 @@
 import os
 import ai_helper
 
-def genereaza_handbook(subiect, model="gemini-2.5-flash"):
+def genereaza_handbook(subiect, model="gemini-2.5-flash", api_key=None):
     try:
         # Folosim modelul configurat cu fallback automat în caz de supraîncărcare (503)
         prompt = f"""Actioneaza ca un expert DevOps. Fa un handbook scurt pentru: {subiect}
@@ -14,6 +14,7 @@ Structura obligatorie:
         raspuns = ai_helper.generate_content_with_retry(
             model=model,
             contents=prompt,
+            api_key=api_key,
         )
 
         return raspuns.text
