@@ -26,7 +26,7 @@ RUN mkdir -p documente invatare
 EXPOSE 8501
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://localhost:8501/_stcore/health || exit 1
+    CMD /bin/sh -c 'BASE="${STREAMLIT_SERVER_BASE_URL_PATH#/}"; curl -fsS "http://localhost:8501${BASE:+/$BASE}/_stcore/health" || exit 1'
 
 # Run the application
 ENTRYPOINT ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
